@@ -1,129 +1,71 @@
 # EMG-Controlled Robotic Hand
 
-A wearable single-channel surface-EMG front end that reads how hard a forearm
-muscle contracts and drives a robotic gripper proportionally. The whole control
-loop runs on a Raspberry Pi Pico rather than on a PC: squeeze harder and the
-grip closes further, relax and it opens.
+A single-channel surface-EMG front end and Raspberry Pi Pico firmware that close a gripper in proportion to forearm muscle effort.
 
-> ### Safety: read this before building anything
->
-> This is an experimental, self-built device that puts electrodes on skin. It
-> is not a medical device, has not been certified, and must not be used for
-> diagnosis, monitoring, or any clinical purpose.
->
-> - **Battery power only.** Never wear the electrodes while anything in the
->   signal path is connected to mains. The driven-right-leg (DRL) circuit
->   actively drives the reference electrode; R14 (390 kΩ) holds body current
->   under 5 µA, but that only holds while the board is isolated from mains.
->   Powering the Pico from a laptop that is plugged in to charge defeats it, so
->   run the host on its own battery whenever electrodes are on skin.
-> - The board carries the silkscreen legend **"BATTERY POWER ONLY - no mains
->   while worn"** and has no provision for a mains adapter.
-> - Build and use it at your own risk.
+![EMG front end rev E, PCB top view](docs/images/pcb.png)
 
-## Status
+**Status:** rev E board built and hand-soldered; firmware flashed and USB telemetry verified on hardware. The analog front end has not yet been powered, so no EMG has been recorded from skin.
 
-The rev E board is built and the digital side works on real hardware. The
-analog front end has not been powered yet, so no EMG has been recorded from
-skin. What has been checked so far:
+> **Safety.** This is an experimental device that puts electrodes on skin. It is not a medical device and must not be used for diagnosis or any clinical purpose. Use battery power only: the driven-right-leg circuit limits body current to under 5 µA only while nothing in the signal path is connected to mains, so run the host from its own battery whenever electrodes are worn.
 
-| Part | State |
+## At a glance
+
+| | |
 |---|---|
-| Analog front end (rev E) | Designed, DRC-clean, fabricated at JLCPCB and hand-soldered. Servo section (J5-J9, J10, C8) left unpopulated. C3 not fitted yet. The +/-9 V rails are not connected, so the front end itself is unverified |
-| Firmware logic | 77 native tests pass (DSP, safety FSM, control law, protocol) |
-| Firmware on hardware | Builds with PlatformIO, flashed to the Pico, enumerates over USB |
-| Telemetry link (bring-up gate 4) | Passes. 10 s capture: 499 frames at 49.87 frames/s, 997.4 Hz sample rate, 0 CRC errors, 0 dropped frames, 0 resyncs |
-| Host tools | Python test suite passes against a simulator, and `host.cli monitor` runs against the real board |
-| On-body EMG | Not done. Next steps are in [`board/revd/bringup.md`](board/revd/bringup.md): connect +/-9 V (check polarity first), check rails and VMID, fit C3, then stage 5 on battery |
+| Signal chain | AD623 in-amp (x20.6), MCP6004 gain stage (x16), designed total gain about 330 |
+| Resolution | 2.443 µV per ADC count, referred to skin |
+| Sampling | 1 kHz on the RP2040 ADC, 442 Hz single-pole anti-alias filter |
+| Board | 100 x 100 mm, 2 layers, all through-hole, KiCad, fabricated at JLCPCB |
+| Firmware tests | 77 native tests pass (DSP, safety state machine, control law, protocol) |
+| Telemetry (bring-up gate 4) | 10 s capture: 499 frames at 49.87 frames/s, 997.4 Hz sample rate, 0 CRC errors, 0 drops |
 
-A few fitted resistors differ from the schematic because I did not have the
-exact values (R5 = 10k, R6 = 3.3k, R11 = R12 = 100k, R13 = 3.3M, R14 = 470k).
-Total gain is about 227 instead of the designed 336. Anything not listed as
-passing above should be treated as unverified.
+Several fitted resistors differ from the schematic (R5 = 10k, R6 = 3.3k, R11 = R12 = 100k, R13 = 3.3M, R14 = 470k), giving a fitted gain of about 227. The servo section (J5 to J10, C8) is unpopulated and C3 is not yet fitted.
 
 ## How it works
 
-```
-electrode (forearm)                        Raspberry Pi Pico (RP2040)
-   │  ~a few hundred µV                        │
-   ▼                                           ▼
-AD623 in-amp  ─►  MCP6004 gain + 442 Hz LPF ─► ADC0 @ 1 kHz ─► 20 Hz HPF,
-   (×20.6)          (×16, total ≈ 330)         │               50/100/150 Hz notches,
-                                               │               rectify + 200 ms RMS envelope
-   driven-right-leg mains rejection            │
-                                               ▼
-                                        safety state machine ─► proportional
-                                        (INIT/IDLE/ACTIVE/HOLD/                map + slew limit
-                                         FAULT/latched ESTOP)                       │
-                                                                                    ▼
-                                                                            servo PWM ─► geared gripper
-```
+- The electrode signal is amplified in two stages, with driven-right-leg mains rejection and a VMID reference.
+- The Pico samples at 1 kHz, applies a 20 Hz high-pass filter and 50/100/150 Hz notches, then rectifies and takes a 200 ms RMS envelope.
+- Contraction strength maps continuously onto grip aperture, with a slew limit. There is no gesture classifier or ML model; one channel measures effort, not posture.
+- A safety state machine (INIT, IDLE, ACTIVE, HOLD, FAULT, latched ESTOP) watches for saturation, flat-line, DC drift and stale data, and releases the grip on a sustained fault.
+- The whole control loop runs on the Pico. The host (a Mac or a Pi 5 over USB) only plots, calibrates and logs, so unplugging it does not stop the gripper.
 
-- The control loop runs entirely on the Pico. The host (a Mac or a Pi 5 over
-  USB) only plots, calibrates, and logs, so if you unplug it the gripper keeps
-  working.
-- One EMG channel measures how hard the muscle is working, not which hand
-  posture you are making. Contraction strength maps continuously onto grip
-  aperture, which suits a one-degree-of-freedom gripper. There is no gesture
-  classifier, no training data, and no ML model to run at runtime. (More in
-  [`firmware/pico_emg/README.md`](firmware/pico_emg/README.md).)
-- There are no force sensors on the board, so the firmware uses signal quality
-  itself as a safety check: it watches for saturation, flat-line, DC drift, and
-  stale data, and releases the grip on a sustained fault instead of freezing it.
+<details>
+<summary><b>Schematic</b></summary>
 
-Key numbers: about 330× total gain, 2.443 µV per ADC count referred to skin,
-1 kHz sampling, 442 Hz single-pole anti-alias, DRL mains rejection, and a
-100 × 100 mm 2-layer through-hole board.
+![EMG front end schematic](docs/images/schematic.png)
 
-## Hardware
+Design constraints and the gain derivation are in [board/revd/constraints.md](board/revd/constraints.md).
 
-The analog front end is a single KiCad project (rev E). Full sources, exported
-gerbers, and fab notes are under [`board/revd/`](board/revd/).
-
-**Schematic.** Two-stage gain, driven-right-leg mains rejection, VMID
-reference, ADC clamp protection, and the isolated servo-output block:
-
-![EMG analog front-end schematic](docs/images/schematic.png)
-
-**PCB.** 100 x 100 mm, 2-layer, all through-hole:
-
-![EMG front-end PCB, top view](docs/images/pcb.png)
+</details>
 
 ## Repository layout
 
-| Path | What |
+| Path | Contents |
 |---|---|
-| [`board/revd/`](board/revd/) | The rev E analog front end: KiCad sources, exported gerbers, and the [`constraints`](board/revd/constraints.md) / [`fab`](board/revd/fab.md) / [`bringup`](board/revd/bringup.md) docs. (The directory is named `revd` for historical reasons; the board it holds is rev E.) |
-| [`firmware/pico_emg/`](firmware/pico_emg/) | RP2040 firmware: header-only DSP, safety FSM, control law, PICO1 telemetry, and 77 native logic tests |
-| [`host/`](host/) | USB observer (plot / calibrate / log), deliberately not in the control loop |
-| [`tests/`](tests/) | Host-side tests, including wire-format parity against the firmware |
-| [`docs/wiring/`](docs/wiring/) | LaTeX wiring / connection guide |
+| [board/revd](board/revd) | Rev E KiCad sources, gerbers, [constraints](board/revd/constraints.md), [fab notes](board/revd/fab.md) and [bring-up](board/revd/bringup.md). The folder is named `revd` for historical reasons |
+| [firmware/pico_emg](firmware/pico_emg) | RP2040 firmware: header-only DSP, safety state machine, control law, PICO1 telemetry, native tests |
+| [host](host) | USB observer for plotting, calibration and logging; not in the control loop |
+| [tests](tests) | Host tests, including wire-format parity against the firmware |
+| [docs/wiring](docs/wiring) | LaTeX wiring and connection guide |
 
-*The 3D-printable gripper CAD is being reworked and will be added in a later
-update.*
+The 3D-printable gripper CAD is being reworked and will be added later.
 
-## Build & test
+## Getting started
 
 ```bash
-# Firmware: Raspberry Pi Pico / RP2040 (PlatformIO)
+# Firmware (PlatformIO)
 cd firmware/pico_emg
 pio run -e pico            # builds firmware.uf2
-./test/run_tests.sh        # 77 native logic tests (compiles the real headers)
+./test/run_tests.sh        # 77 native logic tests
 
-# Host tools: Python, from the repo root
-python3 -m pytest                        # host test suite
+# Host tools, from the repository root
+python3 -m pytest
 python3 -m host.cli selftest             # no hardware needed
-python3 -m host.cli --simulate monitor   # run the pipeline against simulated EMG
+python3 -m host.cli --simulate monitor   # pipeline against simulated EMG
 ```
 
-## Bring-up
+If you build the board, follow [bringup.md](board/revd/bringup.md) in order and stop at any failed gate. Stages 4 to 6 need the host running on battery. Next steps: connect the +/-9 V rails (check polarity first), check rails and VMID, fit C3, then stage 5 on battery.
 
-If you fabricate the board, work through
-[`board/revd/bringup.md`](board/revd/bringup.md) top to bottom and do not skip a
-failed gate. Several stages put voltage near skin, and stages 4–6 need the host
-running on battery, unplugged from mains. Only when every gate passes with real
-numbers should any part of this be described as working.
-
-## License
+## Licence
 
 [MIT](LICENSE) © 2026 Paing Hein Htet.
